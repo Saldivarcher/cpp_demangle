@@ -556,6 +556,8 @@ where
     //  argument pack.
     is_template_argument_pack: bool,
 
+    is_explicit_obj_param: bool,
+
     // Whether to show function parameters.
     // This must be set to true before calling `demangle` on `Encoding`
     // unless that call is via the toplevel call to `MangledName::demangle`.
@@ -615,6 +617,7 @@ where
             is_template_prefix: false,
             is_template_prefix_in_nested_name: false,
             is_template_argument_pack: false,
+            is_explicit_obj_param: false,
             show_params: !options.no_params,
             show_return_type: !options.no_return_type,
             show_expression_literal_types: !options.hide_expression_literal_types,
@@ -1037,6 +1040,12 @@ where
         }
 
         let mut need_comma = false;
+
+        // Only the first param should have `this`.
+        if ctx.is_explicit_obj_param {
+            write!(ctx, "this ")?;
+        }
+
         for arg in self.iter() {
             if need_comma {
                 write!(ctx, ", ")?;
@@ -1938,6 +1947,9 @@ impl<'a> GetLeafName<'a> for UnscopedTemplateName {
 /// ```text
 /// <nested-name> ::= N [<CV-qualifiers>] [<ref-qualifier>] <prefix> <unqualified-name> E
 ///               ::= N [<CV-qualifiers>] [<ref-qualifier>] <template-prefix> <template-args> E
+///               ::= N H <prefix> <unqualified-name> E
+///               ::= N H <template-prefix> <template-args> E
+
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NestedName {
@@ -1951,6 +1963,12 @@ pub enum NestedName {
 
     /// A nested template name. The `<template-args>` are part of the `PrefixHandle`.
     Template(CvQualifiers, Option<RefQualifier>, PrefixHandle),
+
+    /// what
+    UnqualifiedWithExplicitObject(PrefixHandle, UnqualifiedName, ExplicitObjectParameter),
+
+    /// the
+    TemplateWithExplicitObject(PrefixHandle, ExplicitObjectParameter),
 }
 
 impl Parse for NestedName {
@@ -1963,19 +1981,28 @@ impl Parse for NestedName {
 
         let tail = consume(b"N", input)?;
 
-        let (cv_qualifiers, tail) =
-            if let Ok((q, tail)) = try_recurse!(CvQualifiers::parse(ctx, subs, tail)) {
-                (q, tail)
-            } else {
-                (Default::default(), tail)
-            };
+        let (cv_qualifiers, ref_qualifier, explicit_obj_param, tail) = match tail.peek() {
+            Some(b'H') => {
+                let (explicit_obj_param, tail) = ExplicitObjectParameter::parse(ctx, subs, tail)?;
+                (Default::default(), None, Some(explicit_obj_param), tail)
+            }
+            _ => {
+                let (cv_qualifiers, tail) =
+                    if let Ok((q, tail)) = try_recurse!(CvQualifiers::parse(ctx, subs, tail)) {
+                        (q, tail)
+                    } else {
+                        (Default::default(), tail)
+                    };
 
-        let (ref_qualifier, tail) =
-            if let Ok((r, tail)) = try_recurse!(RefQualifier::parse(ctx, subs, tail)) {
-                (Some(r), tail)
-            } else {
-                (None, tail)
-            };
+                let (ref_qualifier, tail) =
+                    if let Ok((r, tail)) = try_recurse!(RefQualifier::parse(ctx, subs, tail)) {
+                        (Some(r), tail)
+                    } else {
+                        (None, tail)
+                    };
+                (cv_qualifiers, ref_qualifier, None, tail)
+            }
+        };
 
         let (prefix, tail) = PrefixHandle::parse(ctx, subs, tail)?;
         let tail = consume(b"E", tail)?;
@@ -1986,15 +2013,24 @@ impl Parse for NestedName {
             PrefixHandle::WellKnown(_) => None,
         };
 
-        match substitutable {
-            Some(&Substitutable::Prefix(Prefix::Nested(ref prefix, ref name))) => Ok((
+        match (substitutable, explicit_obj_param) {
+            (Some(&Substitutable::Prefix(Prefix::Nested(ref prefix, ref name))), None) => Ok((
                 NestedName::Unqualified(cv_qualifiers, ref_qualifier, prefix.clone(), name.clone()),
                 tail,
             )),
-            Some(&Substitutable::Prefix(Prefix::Template(..))) => Ok((
+            (Some(&Substitutable::Prefix(Prefix::Template(..))), None) => Ok((
                 NestedName::Template(cv_qualifiers, ref_qualifier, prefix),
                 tail,
             )),
+            (Some(&Substitutable::Prefix(Prefix::Nested(ref prefix, ref name))), Some(param)) => {
+                Ok((
+                    NestedName::UnqualifiedWithExplicitObject(prefix.clone(), name.clone(), param),
+                    tail,
+                ))
+            }
+            (Some(&Substitutable::Prefix(Prefix::Template(..))), Some(param)) => {
+                Ok((NestedName::TemplateWithExplicitObject(prefix, param), tail))
+            }
             _ => Err(error::Error::UnexpectedText),
         }
     }
@@ -2002,9 +2038,10 @@ impl Parse for NestedName {
 
 impl NestedName {
     /// Get the CV-qualifiers for this name.
-    pub fn cv_qualifiers(&self) -> &CvQualifiers {
+    pub fn cv_qualifiers(&self) -> Option<&CvQualifiers> {
         match *self {
-            NestedName::Unqualified(ref q, ..) | NestedName::Template(ref q, ..) => q,
+            NestedName::Unqualified(ref q, ..) | NestedName::Template(ref q, ..) => Some(q),
+            _ => None,
         }
     }
 
@@ -2017,12 +2054,23 @@ impl NestedName {
         }
     }
 
+    /// Get the ref-qualifier for this name, if one exists.
+    pub fn has_explicit_obj_param(&self) -> bool {
+        match *self {
+            NestedName::UnqualifiedWithExplicitObject(_, _, ref _r)
+            | NestedName::TemplateWithExplicitObject(_, ref _r) => true,
+            _ => false,
+        }
+    }
     // Not public because the prefix means different things for different
     // variants, and for `::Template` it actually contains part of what
     // conceptually belongs to `<nested-name>`.
     fn prefix(&self) -> &PrefixHandle {
         match *self {
-            NestedName::Unqualified(_, _, ref p, _) | NestedName::Template(_, _, ref p) => p,
+            NestedName::Unqualified(_, _, ref p, _)
+            | NestedName::Template(_, _, ref p)
+            | NestedName::UnqualifiedWithExplicitObject(ref p, _, _)
+            | NestedName::TemplateWithExplicitObject(ref p, _) => p,
         }
     }
 }
@@ -2039,7 +2087,8 @@ where
         let ctx = try_begin_demangle!(self, ctx, scope);
 
         match *self {
-            NestedName::Unqualified(_, _, ref p, ref name) => {
+            NestedName::Unqualified(_, _, ref p, ref name)
+            | NestedName::UnqualifiedWithExplicitObject(ref p, ref name, _) => {
                 ctx.push_demangle_node(DemangleNodeType::NestedName);
                 p.demangle(ctx, scope)?;
                 if name.accepts_double_colon() {
@@ -2048,19 +2097,26 @@ where
                 name.demangle(ctx, scope)?;
                 ctx.pop_demangle_node();
             }
-            NestedName::Template(_, _, ref p) => {
+            NestedName::Template(_, _, ref p)
+            | NestedName::TemplateWithExplicitObject(ref p, _) => {
                 ctx.is_template_prefix_in_nested_name = true;
                 p.demangle(ctx, scope)?;
                 ctx.is_template_prefix_in_nested_name = false;
             }
         }
 
+        if self.has_explicit_obj_param() {
+            ctx.is_explicit_obj_param = true;
+        }
+
         if let Some(inner) = ctx.pop_inner() {
             inner.demangle_as_inner(ctx, scope)?;
         }
 
-        if self.cv_qualifiers() != &CvQualifiers::default() && ctx.show_params {
-            self.cv_qualifiers().demangle(ctx, scope)?;
+        if let Some(cv_qualifiers) = self.cv_qualifiers() {
+            if cv_qualifiers != &CvQualifiers::default() && ctx.show_params {
+                cv_qualifiers.demangle(ctx, scope)?;
+            }
         }
 
         if let Some(ref refs) = self.ref_qualifier() {
@@ -2075,7 +2131,10 @@ where
 impl GetTemplateArgs for NestedName {
     fn get_template_args<'a>(&'a self, subs: &'a SubstitutionTable) -> Option<&'a TemplateArgs> {
         match *self {
-            NestedName::Template(_, _, ref prefix) => prefix.get_template_args(subs),
+            NestedName::Template(_, _, ref prefix)
+            | NestedName::TemplateWithExplicitObject(ref prefix, _) => {
+                prefix.get_template_args(subs)
+            }
             _ => None,
         }
     }
@@ -2084,10 +2143,12 @@ impl GetTemplateArgs for NestedName {
 impl<'a> GetLeafName<'a> for NestedName {
     fn get_leaf_name(&'a self, subs: &'a SubstitutionTable) -> Option<LeafName<'a>> {
         match *self {
-            NestedName::Unqualified(_, _, ref prefix, ref name) => name
+            NestedName::Unqualified(_, _, ref prefix, ref name)
+            | NestedName::UnqualifiedWithExplicitObject(ref prefix, ref name, _) => name
                 .get_leaf_name(subs)
                 .or_else(|| prefix.get_leaf_name(subs)),
-            NestedName::Template(_, _, ref prefix) => prefix.get_leaf_name(subs),
+            NestedName::Template(_, _, ref prefix)
+            | NestedName::TemplateWithExplicitObject(ref prefix, _) => prefix.get_leaf_name(subs),
         }
     }
 }
@@ -4015,6 +4076,19 @@ define_vocabulary! {
     pub enum RefQualifier {
         LValueRef(b"R", "&"),
         RValueRef(b"O", "&&")
+    }
+}
+
+define_vocabulary! {
+    /// A <ref-qualifier> production.
+    ///
+    /// ```text
+    /// <ref-qualifier> ::= R   # & ref-qualifier
+    ///                 ::= O   # && ref-qualifier
+    /// ```
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ExplicitObjectParameter {
+        ExplicitObjectParameter(b"H", "this")
     }
 }
 
